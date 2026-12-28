@@ -25,6 +25,14 @@ function hasBinding (path, bindingName) {
   return path.scope.hasBinding(bindingName);
 }
 
+// Babel's scope.hasBinding() reports `eval` and `arguments` as bound even
+// when there is no binding, so unbound checks for them must use getBinding.
+// Unbound `eval`/`arguments` in assignment position would otherwise survive
+// into the strict-mode (ESM) output, where assigning to them is a SyntaxError.
+function isUnboundStrictReserved (path, name) {
+  return (name === 'eval' || name === 'arguments') && path.scope.getBinding(name) === undefined;
+}
+
 function isLive(path) {
   const seen = new Set();
   let curPath = path;
@@ -445,6 +453,64 @@ module.exports = function ({ types: t }) {
   let filenameReplace;
   let dirnameReplace;
   let moduleNode;
+
+  // Inside a function, assigning to unbound `arguments` needs a local alias
+  // (same approach as the `arguments` case in AssignmentExpression).
+  function getArgumentsAlias (path, state) {
+    const fnPath = getFunctionScope(path);
+    if (!fnPath)
+      return null;
+    if (state.argsId && state.argsFn === fnPath.node)
+      return state.argsId;
+    const uid = path.scope.generateUidIdentifier('arguments');
+    fnPath.unshiftContainer('body', [t.variableDeclaration('let', [t.variableDeclarator(uid, t.identifier('arguments'))])]);
+    state.argsId = uid;
+    state.argsFn = fnPath.node;
+    return uid;
+  }
+
+  // Rewrite unbound `eval`/`arguments` targets in an assignment pattern
+  // (e.g. `({ eval } = {})`, `[eval] = []`) to `_global.eval` / `_global.arguments`.
+  // Reads and direct `eval(...)` calls are untouched: only assignment targets
+  // are illegal in strict mode.
+  function rewriteUnboundStrictReservedTargets (path, state, node) {
+    if (t.isIdentifier(node)) {
+      if (isUnboundStrictReserved(path, node.name)) {
+        if (node.name === 'arguments' && state.functionDepth > 0) {
+          const alias = getArgumentsAlias(path, state);
+          if (alias)
+            return alias;
+        }
+        else {
+          state.usesGlobal = true;
+          return t.memberExpression(state.globalIdentifier, node);
+        }
+      }
+      return node;
+    }
+    if (t.isAssignmentPattern(node)) {
+      node.left = rewriteUnboundStrictReservedTargets(path, state, node.left);
+      return node;
+    }
+    if (t.isObjectPattern(node)) {
+      for (const prop of node.properties) {
+        if (t.isRestElement(prop))
+          prop.argument = rewriteUnboundStrictReservedTargets(path, state, prop.argument);
+        else if (t.isObjectProperty(prop))
+          prop.value = rewriteUnboundStrictReservedTargets(path, state, prop.value);
+      }
+      return node;
+    }
+    if (t.isArrayPattern(node)) {
+      node.elements = node.elements.map(el => el ? rewriteUnboundStrictReservedTargets(path, state, el) : el);
+      return node;
+    }
+    if (t.isRestElement(node)) {
+      node.argument = rewriteUnboundStrictReservedTargets(path, state, node.argument);
+      return node;
+    }
+    return node;
+  }
 
   return {
     visitor: {
@@ -1525,25 +1591,85 @@ module.exports = function ({ types: t }) {
 
           // arguments assignment
           if (identifierName === 'arguments' && path.scope.getBinding(identifierName) === undefined && state.functionDepth > 0) {
-            const fnPath = getFunctionScope(path);
-            if (fnPath) {
-              const uid = path.scope.generateUidIdentifier('arguments');
-              fnPath.unshiftContainer('body', [t.variableDeclaration('let', [t.variableDeclarator(uid, t.identifier('arguments'))])]);
-              state.argsId = uid;
-              state.argsFn = fnPath.node;
-              path.get('left').replaceWith(uid);
-            }
+            const alias = getArgumentsAlias(path, state);
+            if (alias)
+              path.get('left').replaceWith(alias);
             return;
           }
 
           /*
-           * Strict conversion (should really be extended to all assignment forms: destructuring, update expression, iterator assignment)
+           * Strict conversion
            * p = 5; where p is unbound -> p added to top scope
+           * Use getBinding, not hasBinding: hasBinding() reports unbound
+           * `eval`/`arguments` as bound, so they would survive as bare
+           * assignments into strict-mode output.
            */
-          if (!state.isStrict && !hasBinding(path, identifierName) && cjsScopeVars.indexOf(identifierName) === -1) {
+          if (!state.isStrict && path.scope.getBinding(identifierName) === undefined && cjsScopeVars.indexOf(identifierName) === -1) {
             state.usesGlobal = true;
-            path.replaceWith(t.assignmentExpression('=', t.memberExpression(state.globalIdentifier, path.node.left), path.node.right));
+            path.replaceWith(t.assignmentExpression(path.node.operator, t.memberExpression(state.globalIdentifier, path.node.left), path.node.right));
           }
+        }
+        else if (!state.isStrict && (t.isObjectPattern(path.node.left) || t.isArrayPattern(path.node.left))) {
+          path.node.left = rewriteUnboundStrictReservedTargets(path, state, path.node.left);
+        }
+      },
+
+      // Unbound `eval++` / `arguments++`
+      UpdateExpression (path, state) {
+        if (state.inserting || state.isStrict || !t.isIdentifier(path.node.argument))
+          return;
+        if (isUnboundStrictReserved(path, path.node.argument.name)) {
+          if (path.node.argument.name === 'arguments' && state.functionDepth > 0) {
+            const alias = getArgumentsAlias(path, state);
+            if (alias)
+              path.get('argument').replaceWith(alias);
+          }
+          else {
+            state.usesGlobal = true;
+            path.get('argument').replaceWith(t.memberExpression(state.globalIdentifier, path.node.argument));
+          }
+        }
+      },
+
+      // Unbound `for (eval in ...)` / `for (arguments of ...)` targets
+      ForInStatement (path, state) {
+        if (state.inserting || state.isStrict)
+          return;
+        if (t.isIdentifier(path.node.left)) {
+          if (isUnboundStrictReserved(path, path.node.left.name)) {
+            if (path.node.left.name === 'arguments' && state.functionDepth > 0) {
+              const alias = getArgumentsAlias(path, state);
+              if (alias)
+                path.get('left').replaceWith(alias);
+            }
+            else {
+              state.usesGlobal = true;
+              path.get('left').replaceWith(t.memberExpression(state.globalIdentifier, path.node.left));
+            }
+          }
+        }
+        else if (t.isObjectPattern(path.node.left) || t.isArrayPattern(path.node.left)) {
+          path.node.left = rewriteUnboundStrictReservedTargets(path, state, path.node.left);
+        }
+      },
+      ForOfStatement (path, state) {
+        if (state.inserting || state.isStrict)
+          return;
+        if (t.isIdentifier(path.node.left)) {
+          if (isUnboundStrictReserved(path, path.node.left.name)) {
+            if (path.node.left.name === 'arguments' && state.functionDepth > 0) {
+              const alias = getArgumentsAlias(path, state);
+              if (alias)
+                path.get('left').replaceWith(alias);
+            }
+            else {
+              state.usesGlobal = true;
+              path.get('left').replaceWith(t.memberExpression(state.globalIdentifier, path.node.left));
+            }
+          }
+        }
+        else if (t.isObjectPattern(path.node.left) || t.isArrayPattern(path.node.left)) {
+          path.node.left = rewriteUnboundStrictReservedTargets(path, state, path.node.left);
         }
       },
 
