@@ -119,9 +119,9 @@ module.exports = function ({ types: t }) {
 
   function getFunctionScope (path) {
     let fnPath = path;
-    while (fnPath.parent && !((t.isFunctionDeclaration(fnPath.parent) || t.isFunctionExpression(fnPath.parent)) && fnPath.parent.body === fnPath.node))
+    while (fnPath && !(t.isFunction(fnPath.parent) && !t.isArrowFunctionExpression(fnPath.parent) && fnPath.parent.body === fnPath.node))
       fnPath = fnPath.parentPath;
-    return fnPath.parent && fnPath;
+    return fnPath;
   }
 
   const cjsScopeVars = ['require', 'module', 'exports', '__filename', '__dirname'];
@@ -446,6 +446,67 @@ module.exports = function ({ types: t }) {
   let dirnameReplace;
   let moduleNode;
 
+  function getArgumentsAlias (path, state) {
+    const fnPath = getFunctionScope(path);
+    if (!fnPath)
+      return null;
+    let alias = state.argsIds.get(fnPath.node);
+    if (!alias) {
+      alias = path.scope.generateUidIdentifier('arguments');
+      state.argsIds.set(fnPath.node, alias);
+      fnPath.unshiftContainer('body', [t.variableDeclaration('let', [t.variableDeclarator(alias, t.identifier('arguments'))])]);
+    }
+    return alias;
+  }
+
+  /*
+   * Unbound assignment targets are rewritten for the strict output:
+   * creating a global by assignment is a ReferenceError, and assigning
+   * to eval / arguments a SyntaxError. scope.hasBinding treats builtins
+   * (including eval / arguments) as bound, so getBinding is used.
+   */
+  function rewriteUnboundTargets (path, state, node, strictReservedOnly) {
+    if (t.isIdentifier(node)) {
+      const name = node.name;
+      if (path.scope.getBinding(name) !== undefined || cjsScopeVars.indexOf(name) !== -1)
+        return node;
+      if (name === 'arguments') {
+        const alias = getArgumentsAlias(path, state);
+        if (alias)
+          return alias;
+      }
+      else if (strictReservedOnly && name !== 'eval') {
+        return node;
+      }
+      state.usesGlobal = true;
+      return t.memberExpression(state.globalIdentifier, node);
+    }
+    if (t.isAssignmentPattern(node)) {
+      node.left = rewriteUnboundTargets(path, state, node.left);
+    }
+    else if (t.isRestElement(node)) {
+      node.argument = rewriteUnboundTargets(path, state, node.argument);
+    }
+    else if (t.isArrayPattern(node)) {
+      node.elements = node.elements.map(el => el && rewriteUnboundTargets(path, state, el));
+    }
+    else if (t.isObjectPattern(node)) {
+      for (const prop of node.properties) {
+        if (t.isRestElement(prop)) {
+          rewriteUnboundTargets(path, state, prop);
+        }
+        else {
+          const value = rewriteUnboundTargets(path, state, prop.value);
+          if (value !== prop.value) {
+            prop.value = value;
+            prop.shorthand = false;
+          }
+        }
+      }
+    }
+    return node;
+  }
+
   return {
     visitor: {
       Program: {
@@ -516,6 +577,7 @@ module.exports = function ({ types: t }) {
           state.nodeRequireBinding = undefined;
           state.requireResolve = false;
           state.globalRefs = new Set();
+          state.argsIds = new Map();
 
           if (path.node.body.length !== 1 ||
               !t.isExpressionStatement(path.node.body[0]) ||
@@ -1283,11 +1345,15 @@ module.exports = function ({ types: t }) {
           return;
         let identifierName = path.node.name;
 
-        if (state.argsId && identifierName === 'arguments' && state.functionDepth > 0 && path.scope.getBinding(identifierName) === undefined) {
+        if (state.argsIds.size && identifierName === 'arguments' && path.scope.getBinding(identifierName) === undefined) {
           const fnPath = getFunctionScope(path);
-          if (fnPath.node === state.argsFn)
-            path.replaceWith(state.argsId);
-          return;
+          const alias = fnPath && state.argsIds.get(fnPath.node);
+          if (alias) {
+            // the alias initializer itself must keep reading the real arguments
+            if (!(t.isVariableDeclarator(path.parent) && path.parent.id === alias))
+              path.replaceWith(alias);
+            return;
+          }
         }
 
         if (!hasBinding(path, identifierName)) {
@@ -1516,35 +1582,25 @@ module.exports = function ({ types: t }) {
 
       /*
        * Unbound global handling
+       * p = 5; where p is unbound -> _global.p = 5
        */
       AssignmentExpression (path, state) {
-        if (state.inserting)
+        if (state.inserting || state.isStrict)
           return;
-        if (t.isIdentifier(path.node.left)) {
-          let identifierName = path.node.left.name;
+        path.node.left = rewriteUnboundTargets(path, state, path.node.left);
+      },
 
-          // arguments assignment
-          if (identifierName === 'arguments' && path.scope.getBinding(identifierName) === undefined && state.functionDepth > 0) {
-            const fnPath = getFunctionScope(path);
-            if (fnPath) {
-              const uid = path.scope.generateUidIdentifier('arguments');
-              fnPath.unshiftContainer('body', [t.variableDeclaration('let', [t.variableDeclarator(uid, t.identifier('arguments'))])]);
-              state.argsId = uid;
-              state.argsFn = fnPath.node;
-              path.get('left').replaceWith(uid);
-            }
-            return;
-          }
+      // an update never creates a global, so only eval / arguments need rewriting
+      UpdateExpression (path, state) {
+        if (state.inserting || state.isStrict)
+          return;
+        path.node.argument = rewriteUnboundTargets(path, state, path.node.argument, true);
+      },
 
-          /*
-           * Strict conversion (should really be extended to all assignment forms: destructuring, update expression, iterator assignment)
-           * p = 5; where p is unbound -> p added to top scope
-           */
-          if (!state.isStrict && !hasBinding(path, identifierName) && cjsScopeVars.indexOf(identifierName) === -1) {
-            state.usesGlobal = true;
-            path.replaceWith(t.assignmentExpression('=', t.memberExpression(state.globalIdentifier, path.node.left), path.node.right));
-          }
-        }
+      'ForInStatement|ForOfStatement' (path, state) {
+        if (state.inserting || state.isStrict)
+          return;
+        path.node.left = rewriteUnboundTargets(path, state, path.node.left);
       },
 
       UnaryExpression (path, state) {
